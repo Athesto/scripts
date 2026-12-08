@@ -3,6 +3,24 @@ set -euo pipefail
 
 PORT="${PORT:-8000}"
 BIND_ADDRESS="${BIND_ADDRESS:-0.0.0.0}"
+SERVE_INDEX="${SERVE_INDEX:-1}"
+TARGET_DIR="."
+
+usage() {
+    cat <<EOF
+Usage: ${0##*/} [options] [directory]
+
+Options:
+  -p, --port PORT       TCP port to listen on (default: ${PORT})
+  -b, --bind ADDRESS    Bind address (default: ${BIND_ADDRESS})
+  -d, --dir DIRECTORY   Directory to serve (default: current directory)
+      --no-index        Always show directory listing even if index.html exists
+  -h, --help            Show this help
+
+Environment variables:
+  PORT, BIND_ADDRESS, SERVE_INDEX (0 or 1)
+EOF
+}
 
 html_encode() {
     local s="$1"
@@ -36,6 +54,15 @@ format_kib() {
     local bytes=$1
     local tenths=$(( (bytes * 10 + 512) / 1024 ))
     printf '%d.%d KiB' "$((tenths / 10))" "$((tenths % 10))"
+}
+
+format_mtime() {
+    local mtime=$1
+    if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then
+        printf '%(%Y-%m-%d %H:%M)T' "$mtime"
+    else
+        date -r "$mtime" '+%Y-%m-%d %H:%M' 2>/dev/null || date -d "@$mtime" '+%Y-%m-%d %H:%M' 2>/dev/null || printf '%s' "$mtime"
+    fi
 }
 
 resolve_dir() {
@@ -73,7 +100,7 @@ get_directory_page() {
         enc_name="$(html_encode "$name")"
         href="$(url_encode "$name")"
         read -r size_bytes mtime <<< "$(stat -c '%s %Y' -- "$item" 2>/dev/null || stat -f '%z %m' -- "$item" 2>/dev/null || printf '0 0')"
-        printf -v modified '%(%Y-%m-%d %H:%M)T' "$mtime"
+        modified="$(format_mtime "$mtime")"
 
         if [[ -d $item ]]; then
             enc_name+="/"
@@ -87,6 +114,10 @@ get_directory_page() {
         rows+="<tr><td><a href=\"./${href}\">${enc_name}</a></td><td>${modified}</td><td>${size_text}</td></tr>"$'\n'
         count=$((count + 1))
     done
+
+    if [[ $count -eq 0 && -z $rows ]]; then
+        rows=$'<tr><td colspan="3" class="empty">Empty directory</td></tr>\n'
+    fi
 
     local total_kib
     total_kib="$(format_kib "$total_bytes")"
@@ -102,13 +133,14 @@ get_directory_page() {
   :root {
     color-scheme: light dark;
     --canvas: light-dark(#fff, #151515);
+    --ink: light-dark(#1a1a1a, #f0f0f0);
     --panel: light-dark(#fff, #1b1b1b);
     --header: light-dark(#f4f6f9, #242424);
     --line: light-dark(#ddd, #444);
     --muted: light-dark(#555, #b5b5b5);
     --accent: light-dark(#16468b, #9ec5ff);
   }
-  body { max-width: 68rem; margin: 2rem auto; padding: 0 1rem; background: var(--canvas); font: .9375rem/1.5 system-ui; }
+  body { max-width: 68rem; margin: 2rem auto; padding: 0 1rem; background: var(--canvas); color: var(--ink); font: .9375rem/1.5 system-ui; }
   h1 { margin: 0 0 .25rem; font-size: 1.5rem; overflow-wrap: anywhere; }
   p { margin: 0 0 1.25rem; color: var(--muted); }
   footer { margin-top: 1.5rem; color: var(--muted); font-size: .875rem; }
@@ -121,6 +153,7 @@ get_directory_page() {
   th:nth-child(n+2), td:nth-child(n+2) { width: 1%; white-space: nowrap; }
   td:not(:first-child) { color: var(--muted); font-variant-numeric: tabular-nums; }
   th:last-child, td:last-child { text-align: right; }
+  td.empty { text-align: center; color: var(--muted); padding: 1.25rem; }
   a { color: var(--accent); text-decoration: none; font-weight: 600; }
   a:hover, a:focus-visible { text-decoration: underline; }
   td a::before { content: ""; display: inline-block; width: .6rem; height: .75rem; margin-right: .6rem; border: 1px solid var(--muted); border-radius: .125rem; vertical-align: -.07em; }
@@ -200,7 +233,7 @@ if [[ ${1:-} == --request ]]; then
             send_response "301 Moved Permanently" "text/plain; charset=utf-8" "Location: ${location}"$'\r\n' ""
             exit 0
         fi
-        if [[ -f "${current}/index.html" && ! -L "${current}/index.html" && -r "${current}/index.html" ]]; then
+        if [[ ${SERVE_INDEX:-1} -eq 1 && -f "${current}/index.html" && ! -L "${current}/index.html" && -r "${current}/index.html" ]]; then
             current="${current}/index.html"
         else
             decoded_path="$(url_decode "$raw_path")"
@@ -234,39 +267,87 @@ if [[ ${1:-} == --request ]]; then
     exit 0
 fi
 
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -p|--port)
+            PORT="$2"
+            shift 2
+            ;;
+        -b|--bind)
+            BIND_ADDRESS="$2"
+            shift 2
+            ;;
+        -d|--dir)
+            TARGET_DIR="$2"
+            shift 2
+            ;;
+        --no-index)
+            SERVE_INDEX=0
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            printf 'Error: unknown option: %s\n' "$1" >&2
+            usage >&2
+            exit 1
+            ;;
+        *)
+            TARGET_DIR="$1"
+            shift
+            ;;
+    esac
+done
+
 case "$0" in
     */*) SCRIPT_PATH="$(resolve_dir "${0%/*}")/${0##*/}" ;;
     *)   SCRIPT_PATH="${PWD}/${0}" ;;
 esac
-ROOT_DIR="$(resolve_dir "${1:-.}")"
-export SCRIPT_PATH ROOT_DIR
 
-printf 'Serving %s on %s:%s (Ctrl+C to stop)\n' "$ROOT_DIR" "$BIND_ADDRESS" "$PORT"
+ROOT_DIR="$(resolve_dir "$TARGET_DIR")" || {
+    printf 'Error: directory not found: %s\n' "$TARGET_DIR" >&2
+    exit 1
+}
+export SCRIPT_PATH ROOT_DIR SERVE_INDEX
+
+if [[ $SERVE_INDEX -eq 1 && -f "${ROOT_DIR}/index.html" && ! -L "${ROOT_DIR}/index.html" ]]; then
+    printf '[note] index.html exists in %s; GET / will serve it (use --no-index to force directory listing)\n' "$ROOT_DIR"
+fi
 
 if command -v socat >/dev/null 2>&1; then
+    printf 'Serving %s on %s:%s via socat (Ctrl+C to stop)\n' "$ROOT_DIR" "$BIND_ADDRESS" "$PORT"
     # shellcheck disable=SC2016
     exec socat "TCP-LISTEN:${PORT},bind=${BIND_ADDRESS},reuseaddr,fork" \
         'SYSTEM:bash "$SCRIPT_PATH" --request'
 elif command -v ncat >/dev/null 2>&1; then
+    printf 'Serving %s on %s:%s via ncat (Ctrl+C to stop)\n' "$ROOT_DIR" "$BIND_ADDRESS" "$PORT"
     # shellcheck disable=SC2016
     exec ncat -lk "$BIND_ADDRESS" "$PORT" --sh-exec 'bash "$SCRIPT_PATH" --request'
 elif command -v nc >/dev/null 2>&1; then
     nc_ver="$(nc --version 2>&1 || true)"
     if [[ $nc_ver == *Ncat* ]]; then
+        printf 'Serving %s on %s:%s via nc/Ncat (Ctrl+C to stop)\n' "$ROOT_DIR" "$BIND_ADDRESS" "$PORT"
         # shellcheck disable=SC2016
         exec nc -lk "$BIND_ADDRESS" "$PORT" --sh-exec 'bash "$SCRIPT_PATH" --request'
     fi
 
     nc_help="$(nc -h 2>&1 || true)"
     nc_cmd=(nc)
-    [[ $nc_help == *"-N"* ]] && nc_cmd+=(-N)
-    [[ $nc_help == *"-q "* || $nc_help == *"[-q"* ]] && nc_cmd+=(-q 0)
+    if [[ $nc_help == *"-N"* ]]; then
+        nc_cmd+=(-N)
+    elif [[ $nc_help == *"-q "* || $nc_help == *"[-q"* ]]; then
+        nc_cmd+=(-q 1)
+    fi
 
     if [[ "$(uname -s)" == "Darwin" ]]; then
         nc_cmd+=(-l "$PORT")
     else
         nc_cmd+=(-l -p "$PORT")
     fi
+
+    printf 'Serving %s on %s:%s via nc (Ctrl+C to stop)\n' "$ROOT_DIR" "$BIND_ADDRESS" "$PORT"
 
     fifo="$(mktemp -u "${TMPDIR:-/tmp}/server-sh.XXXXXX")"
     mkfifo "$fifo"
@@ -278,6 +359,6 @@ elif command -v nc >/dev/null 2>&1; then
         bash "$SCRIPT_PATH" --request < "$fifo" | "${nc_cmd[@]}" > "$fifo" || true
     done
 else
-    printf 'Error: no se encontró socat, ncat ni nc en este sistema.\n' >&2
+    printf 'Error: socat, ncat or nc not found.\n' >&2
     exit 1
 fi
