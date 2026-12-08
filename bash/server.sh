@@ -152,7 +152,7 @@ send_response() {
 }
 
 if [[ ${1:-} == --request ]]; then
-    IFS= read -r -t 2 request_line || exit 0
+    IFS= read -r request_line || exit 0
     request_line="${request_line%$'\r'}"
     read -r method raw_target version _ <<< "$request_line"
 
@@ -243,6 +243,41 @@ export SCRIPT_PATH ROOT_DIR
 
 printf 'Serving %s on %s:%s (Ctrl+C to stop)\n' "$ROOT_DIR" "$BIND_ADDRESS" "$PORT"
 
-# shellcheck disable=SC2016
-exec socat "TCP-LISTEN:${PORT},bind=${BIND_ADDRESS},reuseaddr,fork" \
-    'SYSTEM:bash "$SCRIPT_PATH" --request'
+if command -v socat >/dev/null 2>&1; then
+    # shellcheck disable=SC2016
+    exec socat "TCP-LISTEN:${PORT},bind=${BIND_ADDRESS},reuseaddr,fork" \
+        'SYSTEM:bash "$SCRIPT_PATH" --request'
+elif command -v ncat >/dev/null 2>&1; then
+    # shellcheck disable=SC2016
+    exec ncat -lk "$BIND_ADDRESS" "$PORT" --sh-exec 'bash "$SCRIPT_PATH" --request'
+elif command -v nc >/dev/null 2>&1; then
+    nc_ver="$(nc --version 2>&1 || true)"
+    if [[ $nc_ver == *Ncat* ]]; then
+        # shellcheck disable=SC2016
+        exec nc -lk "$BIND_ADDRESS" "$PORT" --sh-exec 'bash "$SCRIPT_PATH" --request'
+    fi
+
+    nc_help="$(nc -h 2>&1 || true)"
+    nc_cmd=(nc)
+    [[ $nc_help == *"-N"* ]] && nc_cmd+=(-N)
+    [[ $nc_help == *"-q "* || $nc_help == *"[-q"* ]] && nc_cmd+=(-q 0)
+
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        nc_cmd+=(-l "$PORT")
+    else
+        nc_cmd+=(-l -p "$PORT")
+    fi
+
+    fifo="$(mktemp -u "${TMPDIR:-/tmp}/server-sh.XXXXXX")"
+    mkfifo "$fifo"
+    trap 'rm -f "$fifo"; exit 0' INT TERM
+    trap 'rm -f "$fifo"' EXIT
+
+    while true; do
+        # shellcheck disable=SC2094
+        bash "$SCRIPT_PATH" --request < "$fifo" | "${nc_cmd[@]}" > "$fifo" || true
+    done
+else
+    printf 'Error: no se encontró socat, ncat ni nc en este sistema.\n' >&2
+    exit 1
+fi
